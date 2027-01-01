@@ -1,0 +1,122 @@
+name: Build Samsung UAPI-7 (android15-6.6)
+
+on:
+  push:
+    branches:
+      - uapi7-samsung-3.5.0
+  workflow_dispatch:
+
+jobs:
+  build-ko:
+    name: Build android15-6.6 kernelsu.ko (Samsung KDP/RKP/DEFEX)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/ylarod/ddk-min:android15-6.6-20261202
+      options: --privileged
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Build kernelsu.ko
+        run: |
+          git config --global --add safe.directory /__w/KernelSU-Next/KernelSU-Next
+          cd kernel
+          CONFIG_KSU=m CC=clang make \
+            CONFIG_KSU_SAMSUNG_KDP=y \
+            CONFIG_KSU_SAMSUNG_RKP=y \
+            CONFIG_KSU_SAMSUNG_DEFEX=y \
+            CONFIG_KSU_SAMSUNG_NO_PATCH_TEXT=y \
+            KSU_MANAGER_PACKAGE=com.rifsxd.ksunext
+
+          OUT_DIR=/github/workspace/out/aarch64
+          mkdir -p "$OUT_DIR"
+          cp kernelsu.ko "$OUT_DIR/android15-6.6_kernelsu.ko"
+          llvm-strip -d "$OUT_DIR/android15-6.6_kernelsu.ko"
+          ls -la "$OUT_DIR/android15-6.6_kernelsu.ko"
+
+      - name: Verify .ko vermagic and Samsung strings
+        run: |
+          KO=/github/workspace/out/aarch64/android15-6.6_kernelsu.ko
+          modinfo "$KO"
+          strings "$KO" | grep -E "vermagic=|Samsung (KDP|RKP|DEFEX)|live patching disabled on Samsung EL2"
+
+      - name: Upload kernelsu.ko artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: aarch64-android15-6.6-ksu-lkm
+          path: /github/workspace/out/aarch64/android15-6.6_kernelsu.ko
+
+  build-ksud:
+    name: Build aarch64 ksuinit + ksud (UAPI-7)
+    needs: [build-ko]
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download kernelsu.ko artifact
+        uses: actions/download-artifact@v7
+        with:
+          name: aarch64-android15-6.6-ksu-lkm
+          path: userspace/ksud/bin/aarch64
+
+      - name: Setup rustup
+        run: |
+          rustup update stable
+          rustup target add aarch64-linux-android
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r29
+
+      - name: Build ksuinit (aarch64-linux-android)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CLANG_PATH="$LLVM_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_PATH"
+          BUILTINS="$($CLANG_PATH --print-resource-dir)/lib/linux/libclang_rt.builtins-aarch64-android.a"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument -C link-arg=$BUILTINS"
+          cd userspace/ksuinit
+          cargo build --target=aarch64-linux-android --release
+          cd ../..
+          cp userspace/ksuinit/target/aarch64-linux-android/release/ksuinit userspace/ksud/bin/aarch64/
+
+      - name: Assemble LKM bootstrap
+        run: |
+          clang --target=aarch64-linux-gnu -c -nostdlib \
+            -o userspace/ksud/.lkm_image_bootstrap.o \
+            userspace/ksud/src/lkm_image_bootstrap.S
+
+      - name: Build ksud (aarch64-linux-android)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CLANG_PATH="$LLVM_BIN/aarch64-linux-android26-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG_PATH"
+          export CC_aarch64_linux_android="$CLANG_PATH"
+          export AR_aarch64_linux_android="$LLVM_BIN/llvm-ar"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot -I$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include/aarch64-linux-android -I$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wno-unused-command-line-argument"
+          cd userspace/ksud
+          cargo build --target aarch64-linux-android --release
+          ls -lh target/aarch64-linux-android/release/ksud
+
+      - name: Verify ksud --version (qemu-user)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+          qemu-aarch64 ./userspace/ksud/target/aarch64-linux-android/release/ksud --version
+
+      - name: Upload ksud artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ksud-aarch64-linux-android
+          path: userspace/ksud/target/aarch64-linux-android/release/ksud
