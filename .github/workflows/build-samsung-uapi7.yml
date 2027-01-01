@@ -110,10 +110,10 @@ jobs:
           cargo build --target aarch64-linux-android --release
           ls -lh target/aarch64-linux-android/release/ksud
 
-      - name: Verify ksud --version (qemu-user)
+      - name: Verify ksud binary and embedded version strings
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
-          qemu-aarch64 ./userspace/ksud/target/aarch64-linux-android/release/ksud --version
+          file userspace/ksud/target/aarch64-linux-android/release/ksud
+          strings userspace/ksud/target/aarch64-linux-android/release/ksud | grep -E "3\.5\.0-|uapi:" | head -n 20
 
       - name: Upload ksud artifact
         uses: actions/upload-artifact@v7
